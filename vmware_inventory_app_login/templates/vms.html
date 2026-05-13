@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-3">
+  <h3>Máquinas Virtuales ({{ count }})</h3>
+  <div>
+    <a class="btn btn-success" href="{{ url_for('export_vms_excel') }}">Exportar VMs (Excel)</a>
+  </div>
+</div>
+<form class="row g-2 mb-3" method="get">
+  <div class="col-sm-10">
+    <input type="text" class="form-control" name="q" placeholder="Buscar por nombre/hostname..." value="{{ q }}">
+  </div>
+  <div class="col-sm-2 d-grid">
+    <button class="btn btn-primary" type="submit">Buscar</button>
+  </div>
+</form>
+<div class="table-responsive">
+  <table class="table table-striped table-hover table-sm align-middle">
+    <thead class="table-dark">
+      <tr>
+        <th>Name</th>
+        <th>PowerState</th>
+        <th>NumCPU</th>
+        <th>MemoryMB</th>
+        <th>GuestFullName</th>
+        <th>GuestHostname</th>
+        <th>IPs</th>
+        <th>VMFolder</th>
+        <th>Host</th>
+        <th>Datastores</th>
+        <th>ToolsStatus</th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for r in rows %}
+      <tr>
+        <td>{{ r.Name }}</td>
+        <td>{{ r.PowerState }}</td>
+        <td>{{ r.NumCPU }}</td>
+        <td>{{ r.MemoryMB }}</td>
+        <td>{{ r.GuestFullName }}</td>
+        <td>{{ r.GuestHostname }}</td>
+        <td style="max-width:220px">{{ r.IPs }}</td>
+        <td>{{ r.VMFolder }}</td>
+        <td>{{ r.Host }}</td>
+        <td>{{ r.Datastores }}</td>
+        <td>{{ r.ToolsStatus }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}
