@@ -1,3 +1,22 @@
-body { font-feature-settings: "tnum"; }
-.table { font-size: 0.9rem; }
-.card .display-6 { font-weight: 700; }
+:root { --nav: #142b40; --action: #00695e; --line: #d8e2e8; }
+* { box-sizing: border-box; }
+body { margin: 0; background: linear-gradient(130deg,#edf6f6,#f7f8fc); color: var(--nav); font: 1rem/1.5 "Segoe UI", sans-serif; min-height: 100vh; }
+nav,.d-flex,.row { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem; }
+nav,thead { background: var(--nav); color: white; }
+nav { padding: .8rem 4%; }
+nav a { color: white; text-decoration: none; }
+nav a:first-child { margin-right:auto; font-size: 1.2rem; font-weight: 700; }
+main { margin: 2rem auto; width: 92%; }
+.card { background: white; padding: 1.6rem; border: 1px solid var(--line); border-radius: .7rem; }
+.login { margin: 6vh auto; max-width: 28rem; }
+.col-md-4 { flex: 1 1 15rem; }
+h5 { font-size: 1rem; margin: 0; }
+.display-6 { font-size: 2.4rem; margin: .5rem 0; }
+input,button,.btn { font: inherit; border-radius: .4rem; padding: .55rem .9rem; }
+button,.btn { cursor:pointer; display: inline-block; border: none; background: var(--action); color: white; text-decoration: none; }
+input { display: block; border: 1px solid #728699; margin: .3rem 0 1rem; width: min(100%,28rem); }
+.table-responsive { overflow: auto; }
+table { border-collapse: collapse; background: white; font-size: .9rem; width: 100%; }
+th,td { padding: .6rem; text-align: left; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; min-width: 7rem; }
+tr:nth-child(even) { background: #eff5f8; }
+[role=alert] { color: #a12427; }

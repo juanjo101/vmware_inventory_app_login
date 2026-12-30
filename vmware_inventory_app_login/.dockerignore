@@ -1,0 +1,10 @@
+*
+!app.py
+!sessions.py
+!inventory.py
+!requirements.txt
+!templates/
+!templates/*.html
+!static/
+!static/style.css
+!static/filter.js

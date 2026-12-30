@@ -1,340 +1,187 @@
-#!/usr/bin/env python3
+"""Single-process inventory viewer. Run with python app.py."""
+import ipaddress
+import json
 import os
+import re
+import secrets
 import ssl
-from datetime import datetime
-from flask import Flask, request, render_template, send_file, redirect, url_for, flash, session
-import pandas as pd
 
-# VMware deps
-try:
-    from pyVim.connect import SmartConnect, Disconnect
-    from pyVmomi import vim
-    # SmartConnectNoSSL might be missing in some pyvmomi versions
-    try:
-        from pyVim.connect import SmartConnectNoSSL
-    except ImportError:
-        SmartConnectNoSSL = None
-except Exception:
-    SmartConnect = SmartConnectNoSSL = Disconnect = None
-    vim = None
+from flask import (Flask, abort, g, redirect, render_template, request,
+                   send_file, session, url_for)
+from waitress import serve
+from werkzeug.exceptions import HTTPException
 
-app = Flask(__name__)
-# Usa una clave de sesión fuerte en producción (p. ej. desde variable de entorno)
-app.secret_key = os.environ.get("FLASK_SECRET_KEY", "cambia-esta-clave")
+import inventory
+from sessions import Sessions
 
-# Config
-MOCK_MODE = os.environ.get("MOCK", "0") == "1"
 
-# -------------------- Helpers de sesión --------------------
-def have_creds():
-    return all(k in session for k in ("vc_host", "vc_user", "vc_pass"))
-
-def clear_creds():
-    for k in ("vc_host", "vc_user", "vc_pass", "vc_port", "vc_insecure"):
-        session.pop(k, None)
-
-# -------------------- Conexión --------------------
-def connect_vsphere():
-    if MOCK_MODE:
-        return None
-    if not have_creds():
-        raise RuntimeError("No has iniciado sesión en vCenter.")
-    host = session.get("vc_host")
-    user = session.get("vc_user")
-    pwd  = session.get("vc_pass")
-    port = int(session.get("vc_port", 443))
-    insecure = bool(int(session.get("vc_insecure", 1)))
-
-    if insecure:
-        if SmartConnectNoSSL is not None:
-            si = SmartConnectNoSSL(host=host, user=user, pwd=pwd, port=port)
-        else:
-            # Fallback if SmartConnectNoSSL is missing: use SmartConnect with unverified context
-            context = ssl._create_unverified_context()
-            si = SmartConnect(host=host, user=user, pwd=pwd, port=port, sslContext=context)
+def create_app(env=None):
+    env = os.environ if env is None else env
+    if env.get("MOCK", "0") not in ("0", "1"):
+        raise ValueError("Invalid MOCK")
+    mock = env.get("MOCK") == "1"
+    key = env.get("FLASK_SECRET_KEY", "")
+    if mock:
+        key = secrets.token_hex(32)
+        target = None
+        hosts = ["127.0.0.1", "localhost"]
     else:
-        context = ssl.create_default_context()
-        si = SmartConnect(host=host, user=user, pwd=pwd, port=port, sslContext=context)
-    return si
+        if not re.fullmatch("[a-fA-F0-9]{64}", key) or len(set(key.lower())) < 10:
+            raise ValueError("Set FLASK_SECRET_KEY to 32 random bytes in hex")
+        host = env.get("APP_HOST", "").lower()
+        if not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,63}", host):
+            raise ValueError("APP_HOST must be a DNS name without port")
+        hosts = [host]
+        target = inventory.configure_target(env)
 
-def disconnect_vsphere(si):
-    if si is not None and Disconnect is not None:
-        try:
-            Disconnect(si)
-        except Exception:
-            pass
+    app = Flask(__name__)
+    app.config.update(
+        SECRET_KEY=key, DEMO=mock, DEBUG=False, TRUSTED_HOSTS=hosts, MAX_CONTENT_LENGTH=8192,
+        SESSION_COOKIE_NAME="demo_sid" if mock else "__Host-inventory",
+        SESSION_COOKIE_SECURE=not mock, SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Strict", SESSION_COOKIE_PATH="/",
+        SESSION_REFRESH_EACH_REQUEST=False,
+    )
+    store = Sessions()
+    app.extensions["inventory_sessions"] = store
 
-# -------------------- Inventario --------------------
-def get_inventory():
-    if MOCK_MODE:
-        # Datos de ejemplo
-        return {
-            "vms":[
-                {"Name":"VM-App-01","PowerState":"poweredOn","NumCPU":4,"MemoryMB":8192,"GuestFullName":"Ubuntu","GuestHostname":"app01","IPs":"10.0.0.11","VMFolder":"Aplicaciones","Host":"esxi01","Datastores":"ds_nvme01","ToolsStatus":"toolsOk"},
-                {"Name":"DB-Prod-01","PowerState":"poweredOn","NumCPU":8,"MemoryMB":16384,"GuestFullName":"Windows Server","GuestHostname":"dbprod01","IPs":"10.0.0.21;10.0.1.21","VMFolder":"Produccion","Host":"esxi02","Datastores":"ds_fc01","ToolsStatus":"toolsOk"},
-                {"Name":"Test-WS","PowerState":"poweredOff","NumCPU":2,"MemoryMB":4096,"GuestFullName":"Windows 10","GuestHostname":"testws","IPs":"","VMFolder":"Testing","Host":"esxi01","Datastores":"ds_sata01","ToolsStatus":"toolsNotRunning"}
-            ],
-            "hosts":[
-                {"Name":"esxi01","Model":"PowerEdge R650","CPUModel":"Intel Xeon Gold","CPUCores":48,"MemoryMB":393216,"ConnectionState":"connected","PowerState":"poweredOn","ProductFullName":"ESXi 8.0.2","Manufacturer":"Dell","BootTime":"2025-09-20 07:41:00"},
-                {"Name":"esxi02","Model":"ProLiant DL380 Gen10","CPUModel":"Intel Xeon Gold","CPUCores":40,"MemoryMB":262144,"ConnectionState":"connected","PowerState":"poweredOn","ProductFullName":"ESXi 7.0.3","Manufacturer":"HPE","BootTime":"2025-10-05 03:17:00"}
-            ],
-            "datastores":[
-                {"Name":"ds_nvme01","CapacityBytes":3*1024**4,"FreeBytes":1.2*1024**4,"Type":"VMFS","Url":"/vmfs/volumes/ds_nvme01"},
-                {"Name":"ds_fc01","CapacityBytes":10*1024**4,"FreeBytes":7.3*1024**4,"Type":"VMFS","Url":"/vmfs/volumes/ds_fc01"},
-                {"Name":"ds_sata01","CapacityBytes":2*1024**4,"FreeBytes":0.5*1024**4,"Type":"VMFS","Url":"/vmfs/volumes/ds_sata01"}
-            ]
-        }
+    @app.before_request
+    def authorize():
+        if mock:
+            if request.remote_addr not in ("127.0.0.1", "::1"):
+                abort(403)
+        elif not request.is_secure or request.host.lower() != hosts[0]:
+            abort(403)
+        if request.endpoint == "static" or request.routing_exception:
+            return
+        if request.query_string:
+            abort(400)
+        g.entry = store.get(session.get("sid"))
+        g.logged = g.entry is not None and g.entry.data is not None
+        if request.method == "POST":
+            if request.mimetype != "application/x-www-form-urlencoded":
+                abort(415)
+            fields = {"csrf"}
+            if request.endpoint == "login" and not mock:
+                fields.update(("user", "password"))
+            if set(request.form) != fields or any(len(request.form.getlist(k)) != 1 for k in fields):
+                abort(400)
+            token = request.form["csrf"]
+            if not g.entry or not token.isascii() or not secrets.compare_digest(token, g.entry.csrf):
+                abort(403)
+        if request.endpoint != "login" and not g.logged:
+            return redirect(url_for("login"), 303)
 
-    si = connect_vsphere()
-    try:
-        content = si.RetrieveContent()
-        # VMs
-        vm_rows = []
-        cview = content.viewManager.CreateContainerView(content.rootFolder, [vim.VirtualMachine], True)
-        for vm in cview.view:
-            summary = vm.summary
-            config = getattr(summary, "config", None)
-            guest  = getattr(summary, "guest", None)
-            runtime= getattr(summary, "runtime", None)
-
-            # IPs
-            ips = []
-            try:
-                for n in (guest.net or []):
-                    if n.ipAddress:
-                        if isinstance(n.ipAddress, list):
-                            ips += n.ipAddress
-                        else:
-                            ips.append(n.ipAddress)
-            except Exception:
-                pass
-
-            # Datastores
-            ds_names = []
-            try:
-                for d in (vm.datastore or []):
-                    name = getattr(getattr(d, "info", None), "name", None)
-                    if name: ds_names.append(name)
-            except Exception:
-                pass
-
-            name_val = getattr(config, "name", None) if config else None
-            if hasattr(name_val, "strip"):
-                name_val = name_val.strip()
-
-            vm_rows.append({
-                "Name": name_val or getattr(vm,"name",None),
-                "PowerState": getattr(runtime, "powerState", None),
-                "NumCPU": getattr(config, "numCpu", None),
-                "MemoryMB": getattr(config, "memorySizeMB", None),
-                "GuestFullName": getattr(config, "guestFullName", None) or getattr(guest, "guestFullName", None),
-                "GuestHostname": getattr(guest, "hostName", None),
-                "IPs": ";".join(sorted(set([ip for ip in ips if ip]))),
-                "VMFolder": getattr(getattr(vm, "parent", None), "name", None),
-                "Host": getattr(getattr(getattr(vm,"runtime",None),"host",None),"name", None),
-                "Datastores": ";".join(ds_names),
-                "ToolsStatus": getattr(guest, "toolsStatus", None),
-            })
-        cview.Destroy()
-
-        # Hosts
-        host_rows = []
-        cview = content.viewManager.CreateContainerView(content.rootFolder, [vim.HostSystem], True)
-        for host in cview.view:
-            hs = host.summary
-            hardware = host.hardware
-            runtime = host.runtime
-            boot_time = getattr(runtime, "bootTime", None)
-            host_rows.append({
-                "Name": getattr(getattr(hs,"config",None),"name", None) or getattr(host,"name",None),
-                "Model": getattr(getattr(hardware,"systemInfo",None),"model", None),
-                "CPUModel": (hardware.cpuPkg[0].description if getattr(hardware,"cpuPkg",None) else None),
-                "CPUCores": getattr(getattr(hardware,"cpuInfo",None),"numCpuThreads", None),
-                "MemoryMB": getattr(hardware,"memorySize", None),
-                "ConnectionState": getattr(runtime,"connectionState", None),
-                "PowerState": getattr(runtime,"powerState", None),
-                "ProductFullName": getattr(getattr(getattr(hs,"config",None),"product",None),"fullName", None),
-                "Manufacturer": getattr(getattr(hardware,"systemInfo",None),"vendor", None),
-                "BootTime": boot_time.isoformat(sep=' ') if boot_time else None,
-            })
-        cview.Destroy()
-
-        # Datastores
-        ds_rows = []
-        cview = content.viewManager.CreateContainerView(content.rootFolder, [vim.Datastore], True)
-        for ds in cview.view:
-            info = ds.summary
-            ds_rows.append({
-                "Name": getattr(info, "name", getattr(ds, "name", None)),
-                "CapacityBytes": getattr(info, "capacity", None),
-                "FreeBytes": getattr(info, "freeSpace", None),
-                "Type": getattr(info, "type", None),
-                "Url": getattr(info, "url", None),
-            })
-        cview.Destroy()
-
-        return {"vms": vm_rows, "hosts": host_rows, "datastores": ds_rows}
-    finally:
-        disconnect_vsphere(si)
-
-def to_dataframe(items):
-    df = pd.DataFrame(items)
-    if not df.empty and df.columns.size > 0:
-        df = df.sort_values(by=df.columns[0], na_position='last')
-    return df
-
-def export_excel(dfs_dict, filename_prefix="inventario_vmware"):
-    output = pd.io.common.BytesIO()
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        for name, df in dfs_dict.items():
-            sheet = name[:31] if name else "Sheet1"
-            df.to_excel(writer, index=False, sheet_name=sheet)
-    output.seek(0)
-    return output, f"{filename_prefix}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
-
-# -------------------- Rutas --------------------
-@app.route("/login", methods=["GET","POST"])
-def login():
-    if request.method == "POST":
-        host = request.form.get("host","").strip()
-        user = request.form.get("user","").strip()
-        pwd  = request.form.get("password","").strip()
-        port = request.form.get("port","443").strip() or "443"
-        insecure = "1" if request.form.get("insecure") == "on" else "0"
-
-        if not host or not user or not pwd:
-            flash("Completa host, usuario y contraseña.", "warning")
-            return render_template("login.html", data=request.form)
-
-        # guarda en sesión
-        session["vc_host"] = host
-        session["vc_user"] = user
-        session["vc_pass"] = pwd
-        session["vc_port"] = port
-        session["vc_insecure"] = insecure
-
-        # prueba conexión rápida (si pyvmomi disponible)
-        if not MOCK_MODE and SmartConnect is None and SmartConnectNoSSL is None:
-            flash("pyvmomi no está instalado. Instala dependencias para conexión real.", "warning")
-            return redirect(url_for("index"))
-        if not MOCK_MODE:
-            try:
-                si = connect_vsphere()
-                disconnect_vsphere(si)
-            except Exception as e:
-                clear_creds()
-                flash(f"No se pudo conectar: {e}", "danger")
-                return render_template("login.html", data=request.form)
-
-        flash("Sesión de vCenter iniciada.", "success")
-        return redirect(url_for("index"))
-    # GET
-    return render_template("login.html", data={})
-
-@app.route("/logout")
-def logout():
-    clear_creds()
-    flash("Has cerrado la sesión de vCenter.", "info")
-    return redirect(url_for("login"))
-
-@app.route("/")
-def index():
-    stats = {"vm_total":0, "hosts_total":0, "ds_total":0}
-    logged = have_creds()
-    if not MOCK_MODE and not logged:
-        return redirect(url_for("login"))
-    try:
-        inv = get_inventory()
-        stats.update({
-            "vm_total": len(inv["vms"]),
-            "hosts_total": len(inv["hosts"]),
-            "ds_total": len(inv["datastores"]),
+    @app.after_request
+    def headers(response):
+        response.headers.update({
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "Content-Security-Policy": "default-src 'none'; style-src 'self'; "
+                                       "form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
         })
-    except Exception as e:
-        flash(str(e), "danger")
-    return render_template("index.html", stats=stats, logged=logged)
+        if not mock and request.is_secure:
+            response.headers["Strict-Transport-Security"] = "max-age=31536000"
+        return response
 
-@app.route("/vms")
-def vms_view():
-    if not MOCK_MODE and not have_creds():
-        return redirect(url_for("login"))
-    q = request.args.get("q", "").strip().lower()
-    inv = get_inventory()
-    rows = inv["vms"]
-    if q:
-        rows = [r for r in rows if q in str(r.get("Name","")).lower() or q in str(r.get("GuestHostname","")).lower()]
-    df = to_dataframe(rows)
-    return render_template("vms.html", rows=df.to_dict(orient="records"), q=q, count=len(rows))
+    @app.errorhandler(Exception)
+    def error(exc):
+        status = exc.code if isinstance(exc, HTTPException) else 500
+        if status >= 500:
+            app.logger.error("Request failed")
+        return "Solicitud no disponible.", status
 
-@app.route("/hosts")
-def hosts_view():
-    if not MOCK_MODE and not have_creds():
-        return redirect(url_for("login"))
-    q = request.args.get("q", "").strip().lower()
-    inv = get_inventory()
-    rows = inv["hosts"]
-    if q:
-        rows = [r for r in rows if q in str(r.get("Name","")).lower() or q in str(r.get("Model","")).lower()]
-    df = to_dataframe(rows)
-    return render_template("hosts.html", rows=df.to_dict(orient="records"), q=q, count=len(rows))
+    def issue(data=None):
+        sid = store.create(data)
+        if not sid:
+            abort(503)
+        session.clear()
+        session["sid"] = sid
+        return store.get(sid)
 
-@app.route("/datastores")
-def datastores_view():
-    if not MOCK_MODE and not have_creds():
-        return redirect(url_for("login"))
-    q = request.args.get("q", "").strip().lower()
-    inv = get_inventory()
-    rows = inv["datastores"]
-    if q:
-        rows = [r for r in rows if q in str(r.get("Name","")).lower() or q in str(r.get("Type","")).lower()]
-    def fmt_bytes(b):
-        try:
-            return round(float(b)/(1024**3), 2)
-        except Exception:
-            return None
-    for r in rows:
-        r["CapacityGiB"] = fmt_bytes(r.get("CapacityBytes"))
-        r["FreeGiB"] = fmt_bytes(r.get("FreeBytes"))
-    df = to_dataframe(rows)
-    return render_template("datastores.html", rows=df.to_dict(orient="records"), q=q, count=len(rows))
+    def form(message=None, status=200):
+        entry = g.entry if not message and g.entry else issue()
+        return render_template("login.html", csrf=entry.csrf, mock=mock, message=message), status
 
-@app.route("/export/excel")
-def export_all_excel():
-    if not MOCK_MODE and not have_creds():
-        return redirect(url_for("login"))
-    inv = get_inventory()
-    dfs = {k: to_dataframe(v) for k, v in inv.items()}
-    bio, fname = export_excel(dfs, filename_prefix="inventario_vmware")
-    return send_file(bio, as_attachment=True, download_name=fname, mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    @app.route("/login", methods=["GET", "POST"])
+    def login():
+        if g.logged:
+            return redirect(url_for("index"), 303)
+        if request.method == "GET":
+            return form()
+        if not store.revoke(session["sid"]):
+            abort(403)
+        session.clear()
+        if mock:
+            data = inventory.demo()
+        else:
+            user, password = request.form["user"], request.form["password"]
+            if (not 1 <= len(user) <= 254 or user.strip() != user or not user.isprintable()
+                    or not 1 <= len(password) <= 1024 or any(c in password for c in "\x00\r\n")):
+                return form("Comprueba los datos.", 400)
+            if not store.allow_attempt():
+                return form("Espera antes de volver a intentarlo.", 429)
+            try:
+                data = inventory.fetch(target, user, password)
+            except ssl.SSLError:
+                app.logger.warning("VMware TLS failure")
+                return form("No se pudo verificar la conexión TLS.", 502)
+            except Exception:
+                app.logger.warning("VMware login or inventory unavailable")
+                return form("No se pudo iniciar la sesión de inventario.", 401)
+        if len(json.dumps(data, ensure_ascii=False).encode()) > 2 * 1024**2:
+            return form("El inventario supera el límite local.", 413)
+        issue(data)
+        return redirect(url_for("index"), 303)
 
-@app.route("/export/vms.xlsx")
-def export_vms_excel():
-    if not MOCK_MODE and not have_creds():
-        return redirect(url_for("login"))
-    inv = get_inventory()
-    df = to_dataframe(inv["vms"])
-    bio, fname = export_excel({"vms": df}, filename_prefix="vms")
-    return send_file(bio, as_attachment=True, download_name=fname, mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    @app.post("/logout")
+    def logout():
+        store.revoke(session["sid"])
+        session.clear()
+        return redirect(url_for("login"), 303)
 
-@app.route("/export/hosts.xlsx")
-def export_hosts_excel():
-    if not MOCK_MODE and not have_creds():
-        return redirect(url_for("login"))
-    inv = get_inventory()
-    df = to_dataframe(inv["hosts"])
-    bio, fname = export_excel({"hosts": df}, filename_prefix="hosts")
-    return send_file(bio, as_attachment=True, download_name=fname, mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    @app.get("/")
+    def index():
+        data = g.entry.data
+        stats = dict(vm_total=len(data["vms"]), hosts_total=len(data["hosts"]),
+                     ds_total=len(data["datastores"]))
+        return render_template("index.html", stats=stats)
 
-@app.route("/export/datastores.xlsx")
-def export_datastores_excel():
-    if not MOCK_MODE and not have_creds():
-        return redirect(url_for("login"))
-    inv = get_inventory()
-    df = to_dataframe(inv["datastores"])
-    bio, fname = export_excel({"datastores": df}, filename_prefix="datastores")
-    return send_file(bio, as_attachment=True, download_name=fname, mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    def listing(kind):
+        rows = g.entry.data[kind]
+        if kind == "datastores":
+            def gib(value):
+                return None if value is None else round(value / 1024**3, 2)
+            rows = [dict(row, CapacityGiB=gib(row["CapacityBytes"]),
+                         FreeGiB=gib(row["FreeBytes"])) for row in rows]
+        return render_template(kind + ".html", rows=rows, count=len(rows))
+
+    def download(kind=None):
+        data = g.entry.data
+        selected = {kind: data[kind]} if kind else data
+        output, name = inventory.export_excel(selected, kind or "inventario_vmware")
+        return send_file(output, as_attachment=True, download_name=name, conditional=False,
+                         mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+    app.add_url_rule("/export/excel", "export_all_excel", download)
+    for kind in ("vms", "hosts", "datastores"):
+        app.add_url_rule("/" + kind, kind + "_view", listing, defaults={"kind": kind})
+        app.add_url_rule("/export/" + kind + ".xlsx", "export_" + kind + "_excel",
+                         download, defaults={"kind": kind})
+    return app
+
 
 if __name__ == "__main__":
-    print("== Inventario VMware (con login) ==")
-    print("Abre /login para ingresar host/usuario/clave. MOCK=1 para modo demo.")
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")), debug=True)
+    application = create_app()
+    application.extensions["inventory_sessions"].start_cleanup()
+    options = {}
+    bind = "127.0.0.1"
+    if os.environ.get("MOCK") != "1":
+        proxy = str(ipaddress.IPv4Address(os.environ.get("PROXY_IP", "127.0.0.1")))
+        options.update(trusted_proxy=proxy, trusted_proxy_headers={"x-forwarded-proto"})
+        if os.environ.get("BIND_ALL") == "1":
+            bind = "0.0.0.0"
+    serve(application, host=bind, port=int(os.environ.get("PORT", "5000")),
+          max_request_body_size=8192, max_request_header_size=16384,
+          outbuf_overflow=64 * 1024**2, expose_tracebacks=False, **options)
